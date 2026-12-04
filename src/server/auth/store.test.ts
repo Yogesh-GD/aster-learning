@@ -8,6 +8,36 @@ function makeStore(key: string, fetcher: typeof fetch) {
 describe("Supabase auth store request authentication", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it("accepts an empty HTTP 201 response for a minimal session insert", async () => {
+    const statuses: number[] = [];
+    let insertPrefer: string | null = null;
+    const fetcher: typeof fetch = async (_input, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "DELETE") {
+        statuses.push(204);
+        return new Response(null, { status: 204 });
+      }
+      insertPrefer = new Headers(init?.headers).get("prefer");
+      statuses.push(201);
+      return new Response(null, { status: 201 });
+    };
+
+    await expect(makeStore("sb_secret_test-only-fixture", fetcher).createSession("a".repeat(64), new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T01:00:00Z"))).resolves.toBeUndefined();
+    expect(statuses).toEqual([204, 201]);
+    expect(insertPrefer).toBe("return=minimal");
+  });
+
+  it("accepts an empty HTTP 204 response", async () => {
+    const fetcher: typeof fetch = async () => new Response(null, { status: 204 });
+    await expect(makeStore("sb_secret_test-only-fixture", fetcher).listDevices()).resolves.toBeUndefined();
+  });
+
+  it("parses a successful HTTP 200 JSON response", async () => {
+    const devices = [{ id: "device-1", participant: "A", label: "Phone", created_at: "2026-01-01T00:00:00Z", last_seen_at: "2026-01-01T00:00:00Z", revoked_at: null }];
+    const fetcher: typeof fetch = async () => Response.json(devices);
+    await expect(makeStore("sb_secret_test-only-fixture", fetcher).listDevices()).resolves.toEqual(devices);
+  });
+
   it("keeps legacy JWT-style service keys in both headers", async () => {
     let requestHeaders = new Headers();
     const fetcher: typeof fetch = async (_input, init) => {
@@ -38,7 +68,7 @@ describe("Supabase auth store request authentication", () => {
     const store = makeStore("sb_secret_test-only-fixture", fetcher);
     let caught: unknown;
     try { await store.listDevices(); } catch (error) { caught = error; }
-    expect(caught).toMatchObject({ name: "AuthStoreError", httpStatus: 404, supabaseCode: "PGRST202", operation: "GET paired_devices", retryable: false });
+    expect(caught).toMatchObject({ name: "AuthStoreError", code: "STORAGE_UNAVAILABLE", httpStatus: 404, supabaseCode: "PGRST202", operation: "GET paired_devices", retryable: false });
     const log = String(logger.mock.calls[0]?.[0]);
     expect(log).toContain("PGRST202");
     expect(log).toContain("GET paired_devices");

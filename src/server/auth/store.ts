@@ -67,7 +67,9 @@ export class SupabaseAuthStore {
         throw error;
       }
       if (response.status === 204) return undefined as T;
-      return await response.json() as T;
+      const responseBody = await response.text();
+      if (responseBody.trim() === "") return undefined as T;
+      return JSON.parse(responseBody) as T;
     } catch (cause) {
       if (cause instanceof AuthStoreError) throw cause;
       throw this.storageFailure(operation, cause);
