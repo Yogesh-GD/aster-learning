@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-type LinkState = "connecting" | "connected" | "disconnected" | "error";
+type LinkState = "connecting" | "subscribed" | "connected" | "disconnected" | "error" | "presence-error";
 type PresenceRecord = { id: string; participant: "A" | "B" };
 export type SignalingEnvelope = { callId: string; event: "offer" | "answer" | "ice"; payload: RTCSessionDescriptionInit | RTCIceCandidateInit | null; ticket: string };
 
@@ -25,8 +25,15 @@ export function RealtimeRoom({ onPresence, onCallEvent, onSignal }: { onPresence
     let onlineKeys = new Set<string>();
     const topic = "realtime:aster:participants";
 
-    const send = (event: string, payload: Record<string, unknown>, messageRef = String(ref++), messageTopic = topic) => {
-      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ topic: messageTopic, event, payload, ref: messageRef, join_ref: joinRef }));
+    let presenceTrackRef: string | null = null;
+    const send = (event: string, payload: Record<string, unknown>, messageRef = String(ref++), messageTopic = topic): string | null => {
+      if (socket?.readyState !== WebSocket.OPEN) return null;
+      socket.send(JSON.stringify({ topic: messageTopic, event, payload, ref: messageRef, join_ref: joinRef }));
+      return messageRef;
+    };
+    const logPresenceDiagnostic = (event: "PRESENCE_TRACKED" | "PRESENCE_TRACK_FAILED", errorCode?: string) => {
+      const record = { timestamp: new Date().toISOString(), severity: event === "PRESENCE_TRACKED" ? "info" : "warn", category: "presence", event, stage: "realtime-client", ...(errorCode ? { errorCode } : {}), environment: process.env.NODE_ENV ?? "unknown" };
+      (event === "PRESENCE_TRACKED" ? console.info : console.warn)(JSON.stringify(record));
     };
     const reportPresence = (keys: string[]) => callbacks.current.onPresence(keys);
     const connect = async () => {
@@ -56,12 +63,26 @@ export function RealtimeRoom({ onPresence, onCallEvent, onSignal }: { onPresence
             const event = JSON.parse(String(message.data)) as { event?: string; ref?: string; payload?: Record<string, unknown> };
             if (event.event === "phx_reply" && event.ref === joinRef && (event.payload?.status === "ok" || event.payload?.status === "error")) {
               if (event.payload.status === "ok") {
-                setState("connected");
+                setState("subscribed");
                 retry = 0;
-                void fetch("/api/realtime/connected", { method: "POST", keepalive: true });
-                send("presence", { type: "presence", event: "track", payload: { last_seen_at: new Date().toISOString() } });
+                presenceTrackRef = send("presence", { type: "presence", event: "track", payload: { last_seen_at: new Date().toISOString() } });
+                if (!presenceTrackRef) {
+                  setState("presence-error");
+                  logPresenceDiagnostic("PRESENCE_TRACK_FAILED", "REALTIME_PRESENCE_TRACK_NOT_SENT");
+                }
                 void fetch("/api/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ state: document.visibilityState === "visible" ? "available" : "away" }), keepalive: true });
               } else setState("error");
+            }
+            if (event.event === "phx_reply" && presenceTrackRef && event.ref === presenceTrackRef && (event.payload?.status === "ok" || event.payload?.status === "error")) {
+              presenceTrackRef = null;
+              if (event.payload.status === "ok") {
+                setState("connected");
+                logPresenceDiagnostic("PRESENCE_TRACKED");
+                void fetch("/api/realtime/connected", { method: "POST", keepalive: true });
+              } else {
+                setState("presence-error");
+                logPresenceDiagnostic("PRESENCE_TRACK_FAILED", "REALTIME_PRESENCE_TRACK_REJECTED");
+              }
             }
             if (event.event === "presence_state" && event.payload && typeof event.payload === "object") {
               const payloadState = (event.payload.state && typeof event.payload.state === "object" ? event.payload.state : event.payload) as Record<string, unknown>;
@@ -86,6 +107,7 @@ export function RealtimeRoom({ onPresence, onCallEvent, onSignal }: { onPresence
         socket.onerror = () => { setState("error"); };
         socket.onclose = () => {
           window.clearInterval(heartbeatTimer); window.clearInterval(tokenTimer); window.clearInterval(presenceTimer);
+          presenceTrackRef = null;
           reportPresence([]);
           if (closed) return;
           setState("disconnected");
@@ -135,5 +157,7 @@ export function RealtimeRoom({ onPresence, onCallEvent, onSignal }: { onPresence
       reportPresence([]);
     };
   }, []);
-  return <span className={`realtime-indicator realtime-${state}`} aria-label={`Realtime ${state}`}><i aria-hidden="true" />{state === "connected" ? "Live" : state === "connecting" ? "Connecting" : state === "error" ? "Connection unavailable" : "Reconnecting"}</span>;
+  const indicatorClass = state === "presence-error" ? "error" : state;
+  const indicatorLabel = state === "connected" ? "Live" : state === "subscribed" ? "Channel ready · checking presence" : state === "presence-error" ? "Presence unavailable" : state === "connecting" ? "Connecting" : state === "error" ? "Connection unavailable" : "Reconnecting";
+  return <span className={`realtime-indicator realtime-${indicatorClass}`} aria-label={`Realtime ${indicatorLabel}`}><i aria-hidden="true" />{indicatorLabel}</span>;
 }

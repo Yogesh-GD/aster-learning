@@ -17,7 +17,10 @@ export function ConnectionPanel({ participant, peerDeviceId }: { participant: "A
   const signalHandler = useRef<((signal: SignalingEnvelope) => void) | null>(null);
   const registerSignalHandler = useCallback((handler: ((signal: SignalingEnvelope) => void) | null) => { signalHandler.current = handler; }, []);
   const handleSignal = useCallback((signal: SignalingEnvelope) => { signalHandler.current?.(signal); }, []);
-  const peerOnline = Boolean(peerDeviceId && onlineKeys.includes(peerDeviceId));
+  const realtimePeerOnline = Boolean(peerDeviceId && onlineKeys.includes(peerDeviceId));
+  const freshPeerState = peerState === "available" || peerState === "away" || peerState === "busy" ? peerState : null;
+  const peerOnline = Boolean(peerDeviceId && (freshPeerState || realtimePeerOnline));
+  const presenceLabel = freshPeerState === "away" ? "Online (Away)" : freshPeerState === "busy" ? "Online (Busy)" : peerOnline ? "Online" : "Offline";
   const otherParticipant = participant === "A" ? "B" : "A";
 
   const refresh = useCallback(async () => {
@@ -27,9 +30,11 @@ export function ConnectionPanel({ participant, peerDeviceId }: { participant: "A
       const callData = await callResponse.json() as { call: Call };
       const presence = await presenceResponse.json() as PresencePayload;
       if (callData.call) setCall(callData.call);
-      setPeerState(presence.peer?.state ?? "offline");
+      const lastSeen = presence.peer?.lastSeenAt ? Date.parse(presence.peer.lastSeenAt) : Number.NaN;
+      const fresh = Number.isFinite(lastSeen) && Date.now() - lastSeen <= 60_000;
+      setPeerState(fresh ? presence.peer?.state ?? "offline" : "offline");
       setError("");
-    } catch { setError("Connection status could not be refreshed."); }
+    } catch { setPeerState("offline"); setError("Connection status could not be refreshed."); }
   }, []);
 
   useEffect(() => { const initial = window.setTimeout(() => void refresh(), 0); const timer = window.setInterval(() => void refresh(), 5_000); return () => { window.clearTimeout(initial); window.clearInterval(timer); }; }, [refresh]);
@@ -52,11 +57,11 @@ export function ConnectionPanel({ participant, peerDeviceId }: { participant: "A
   const description = !call ? "No active call." : call.state === "ringing" ? (isCaller ? `Calling Participant ${otherParticipant}…` : `Incoming call from Participant ${otherParticipant}.`) : call.state === "accepted" ? "Call accepted. Preparing audio…" : call.state === "connecting" ? "Preparing secure connection…" : call.state === "active" ? "Audio call connected." : `Call ${call.state}.`;
 
   return <section className="connection-panel">
-    <div className="connection-status-head"><div><p className="eyebrow">TWO DEVICE CONNECTION</p><h2>Participant {otherParticipant}</h2><p className="private-access-copy">{peerOnline ? `Online · ${peerState}` : "Offline"}</p></div><RealtimeRoom onPresence={setOnlineKeys} onCallEvent={() => void refresh()} onSignal={handleSignal} /></div>
-    <div className={`participant-presence ${peerOnline ? "is-online" : "is-offline"}`} role="status"><i aria-hidden="true" /> Participant {otherParticipant} is {peerOnline ? "online" : "offline"}</div>
+    <div className="connection-status-head"><div><p className="eyebrow">TWO DEVICE CONNECTION</p><h2>Participant {otherParticipant}</h2><p className="private-access-copy">{presenceLabel}</p></div><RealtimeRoom onPresence={setOnlineKeys} onCallEvent={() => void refresh()} onSignal={handleSignal} /></div>
+    <div className={`participant-presence ${peerOnline ? "is-online" : "is-offline"}`} role="status"><i aria-hidden="true" /> Participant {otherParticipant} is {presenceLabel}</div>
     <div className="call-state-card"><p className="eyebrow">CALL STATUS</p><h3>{description}</h3>{call && <p className="private-dashboard-note">{call.state === "ringing" ? `Request expires ${new Date(call.expiresAt).toLocaleTimeString()}.` : `Call ID ${call.id.slice(0, 8)} · ${call.state}`}</p>}</div>
     <div className="call-actions">
-      {(!call || terminalCall) && <button className="button button-dark" disabled={!peerOnline || busy} onClick={() => void act("initiate")}>{busy ? "Starting…" : peerOnline ? "Start call request" : "Participant is offline"}</button>}
+      {(!call || terminalCall) && <button className="button button-dark" disabled={busy} onClick={() => void act("initiate")}>{busy ? "Starting…" : `Call Participant ${otherParticipant}`}</button>}
       {call && isRinging && isCaller && <button className="button button-outline" disabled={busy} onClick={() => void act("cancel")}>Cancel request</button>}
       {call && isRinging && !isCaller && <><button className="button button-dark" disabled={busy} onClick={() => void act("accept")}>Accept call request</button><button className="button button-outline" disabled={busy} onClick={() => void act("decline")}>Decline</button></>}
       {call && !isRinging && !terminalCall && <button className="button button-outline" disabled={busy} onClick={() => void act("end")}>End call</button>}

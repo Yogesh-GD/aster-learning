@@ -13,6 +13,7 @@ declare
   session_untrusted uuid := gen_random_uuid();
   session_expired uuid := gen_random_uuid();
   request_a uuid := gen_random_uuid();
+  request_a_again uuid := gen_random_uuid();
   request_b uuid := gen_random_uuid();
   request_c uuid := gen_random_uuid();
   request_replacement uuid := gen_random_uuid();
@@ -41,6 +42,7 @@ begin
   insert into public.device_pairing_requests(id, session_id, credential_hash, label, created_at, expires_at)
     values
       (request_a, session_a, md5(random()::text) || md5(random()::text), 'Test A', at_time, at_time + interval '5 minutes'),
+      (request_a_again, session_a, md5(random()::text) || md5(random()::text), 'Already paired A', at_time, at_time + interval '5 minutes'),
       (request_b, session_b, md5(random()::text) || md5(random()::text), 'Test B', at_time, at_time + interval '5 minutes'),
       (request_c, session_c, md5(random()::text) || md5(random()::text), 'Test C', at_time, at_time + interval '5 minutes'),
       (request_replacement, session_replacement, md5(random()::text) || md5(random()::text), 'Replacement B', at_time, at_time + interval '5 minutes'),
@@ -50,6 +52,14 @@ begin
   select device_id, participant into device_a, assigned_participant
     from public.confirm_device_pairing(session_a, request_a, null, at_time);
   if assigned_participant <> 'A' then raise exception 'first paired device must be Participant A'; end if;
+
+  failed := false;
+  begin
+    perform * from public.confirm_device_pairing(session_a, request_a_again, null, at_time);
+  exception when invalid_parameter_value then
+    failed := sqlerrm = 'SESSION_ALREADY_PAIRED';
+  end;
+  if not failed then raise exception 'an already paired session must be rejected'; end if;
 
   select device_id, participant into device_b, assigned_participant
     from public.confirm_device_pairing(session_b, request_b, session_a, at_time);
