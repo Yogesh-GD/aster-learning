@@ -6,7 +6,7 @@ export type AuthEvent =
   | "PRESENCE_CONNECTED" | "PRESENCE_DISCONNECTED" | "PRESENCE_STALE" | "CALL_INITIATED" | "CALL_RINGING" | "CALL_ACCEPTED" | "CALL_DECLINED" | "CALL_EXPIRED" | "CALL_ENDED" | "SIGNALING_DISCONNECTED" | "WEBRTC_FAILED" | "AUDIO_PERMISSION_DENIED"
   | "PUSH_SUBSCRIPTION_CREATED" | "PUSH_SUBSCRIPTION_DELETED" | "PUSH_DELIVERY_SENT" | "PUSH_DELIVERY_FAILED" | "PUSH_SUBSCRIPTION_INVALID" | "HEALTH_CHECK_FAILED" | "APP_ERROR";
 
-type EventContext = { correlationId?: string; callId?: string; participant?: "A" | "B"; stage?: string; errorCode?: string; retryable?: boolean };
+type EventContext = { correlationId?: string; callId?: string; participant?: "A" | "B"; stage?: string; operation?: string; httpStatus?: number; errorCode?: string; retryable?: boolean };
 export const newCorrelationId = () => randomUUID();
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function correlationIdFrom(request: Request) {
@@ -22,6 +22,6 @@ let lastPresenceStaleLog = 0;
 export function logAuthEvent(event: AuthEvent, level: "info" | "warn" | "error" = "info", context: EventContext = {}) {
   if (event === "PRESENCE_STALE") { const now = Date.now(); if (now - lastPresenceStaleLog < 60_000) return; lastPresenceStaleLog = now; }
   const prefix = event.split("_")[0];
-  const record = redactLogFields({ timestamp: new Date().toISOString(), severity: level, category: categories[prefix] ?? "application", event, correlationId: context.correlationId ?? newCorrelationId(), ...(context.callId && { callId: context.callId }), ...(context.participant && { participant: context.participant }), stage: context.stage ?? "server", errorCode: context.errorCode ?? (level === "error" ? event : undefined), retryable: context.retryable ?? (level === "error"), environment: process.env.NODE_ENV ?? "unknown" });
+  const record = redactLogFields({ timestamp: new Date().toISOString(), severity: level, category: categories[prefix] ?? "application", event, correlationId: context.correlationId ?? newCorrelationId(), ...(context.callId && { callId: context.callId }), ...(context.participant && { participant: context.participant }), stage: context.stage ?? "server", ...(context.operation && { operation: context.operation }), ...(context.httpStatus !== undefined && { httpStatus: context.httpStatus }), errorCode: context.errorCode ?? (level === "error" ? event : undefined), retryable: context.retryable ?? (level === "error"), environment: process.env.NODE_ENV ?? "unknown" });
   (level === "error" ? console.error : level === "warn" ? console.warn : console.info)(JSON.stringify(record));
 }

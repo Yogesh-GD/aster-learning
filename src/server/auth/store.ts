@@ -1,6 +1,7 @@
 import "server-only";
 import type { AuthConfig } from "@/server/auth/config";
 import { AuthStoreError } from "@/server/auth/errors";
+import { logAuthEvent } from "@/server/auth/logger";
 
 type SessionRow = { id: string; expires_at: string; revoked_at: string | null; device_id: string | null };
 type DeviceRow = { id: string; participant: "A" | "B"; revoked_at: string | null; last_seen_at: string };
@@ -8,6 +9,7 @@ type RateLimitRow = { allowed: boolean; retry_after_seconds: number };
 type RateLimitResult = { allowed: boolean; retryAfterSeconds: number };
 export type SessionLookup = { state: "active" | "expired" | "revoked"; expiresAt: string; sessionId: string; deviceId: string | null } | null;
 export type EncryptedPushSubscription = { ciphertext: string; iv: string; tag: string; expiresAt: string | null };
+const safeSupabaseCode = (value: unknown): value is string => typeof value === "string" && (/^[0-9A-Z]{5}$/.test(value) || /^PGRST[0-9]{3}$/.test(value));
 
 export class SupabaseAuthStore {
   private readonly baseUrl: string;
@@ -18,7 +20,30 @@ export class SupabaseAuthStore {
     this.serviceRoleKey = config.serviceRoleKey;
   }
 
+  private operationName(path: string, method: string) {
+    const resource = path.split("?", 1)[0];
+    return `${method.toUpperCase()} ${resource.startsWith("rpc/") ? `rpc.${resource.slice(4)}` : resource}`;
+  }
+
+  private logStorageFailure(error: AuthStoreError) {
+    logAuthEvent("AUTH_STORAGE_ERROR", "error", {
+      stage: "supabase-rest",
+      operation: error.operation,
+      httpStatus: error.httpStatus,
+      errorCode: error.supabaseCode ?? error.code,
+      retryable: error.retryable,
+    });
+  }
+
+  private storageFailure(operation: string, cause?: unknown) {
+    const error = new AuthStoreError("STORAGE_UNAVAILABLE", { operation, cause });
+    this.logStorageFailure(error);
+    return error;
+  }
+
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const method = init.method ?? "GET";
+    const operation = this.operationName(path, method);
     try {
       const response = await this.fetcher(`${this.baseUrl}/rest/v1/${path}`, {
         ...init,
@@ -26,7 +51,7 @@ export class SupabaseAuthStore {
         signal: AbortSignal.timeout(5_000),
         headers: {
           apikey: this.serviceRoleKey,
-          Authorization: `Bearer ${this.serviceRoleKey}`,
+          ...(!this.serviceRoleKey.startsWith("sb_") && { Authorization: `Bearer ${this.serviceRoleKey}` }),
           "Content-Type": "application/json",
           ...(init.headers as Record<string, string> | undefined),
         },
@@ -35,12 +60,17 @@ export class SupabaseAuthStore {
         const body = await response.json().catch(() => null) as { message?: string } | null;
         const allowedCodes = new Set(["SESSION_INVALID", "PAIRING_INVALID", "SESSION_ALREADY_PAIRED", "PAIRING_SLOTS_FULL", "APPROVAL_REQUIRED", "DEVICE_INVALID", "CALL_INVALID", "CALL_UNAUTHORIZED", "CALL_TRANSITION_INVALID", "PRESENCE_STATE_INVALID"]);
         const code = typeof body?.message === "string" && allowedCodes.has(body.message) ? body.message : "STORAGE_UNAVAILABLE";
-        throw new AuthStoreError(code);
+        const responseBody = body as ({ code?: unknown } | null);
+        const supabaseCode = safeSupabaseCode(responseBody?.code) ? responseBody.code : undefined;
+        const error = new AuthStoreError(code, { operation, httpStatus: response.status, supabaseCode, retryable: response.status === 429 || response.status >= 500 });
+        this.logStorageFailure(error);
+        throw error;
       }
       if (response.status === 204) return undefined as T;
       return await response.json() as T;
-    } catch {
-      throw new AuthStoreError();
+    } catch (cause) {
+      if (cause instanceof AuthStoreError) throw cause;
+      throw this.storageFailure(operation, cause);
     }
   }
 
@@ -50,7 +80,7 @@ export class SupabaseAuthStore {
       body: JSON.stringify({ p_key_hash: keyHash, p_now: now.toISOString(), p_max_attempts: maxAttempts, p_window_seconds: windowSeconds, p_block_seconds: blockSeconds }),
     });
     const result = rows[0];
-    if (!result || typeof result.allowed !== "boolean") throw new AuthStoreError();
+    if (!result || typeof result.allowed !== "boolean") throw this.storageFailure("rpc.consume_auth_login_attempt");
     return { allowed: result.allowed, retryAfterSeconds: Math.max(0, result.retry_after_seconds ?? 0) };
   }
 
@@ -115,7 +145,7 @@ export class SupabaseAuthStore {
   async createPairingRequest(sessionId: string, credentialHash: string, label: string, now: Date) {
     await this.request<undefined>(`device_pairing_requests?session_id=eq.${encodeURIComponent(sessionId)}&state=eq.pending`, { method: "PATCH", headers: { Prefer: "return=minimal" }, body: JSON.stringify({ state: "expired" }) });
     const rows = await this.request<{ id: string }[]>("device_pairing_requests?select=id", { method: "POST", headers: { Prefer: "return=representation" }, body: JSON.stringify({ session_id: sessionId, credential_hash: credentialHash, label, state: "pending", created_at: now.toISOString(), expires_at: new Date(now.getTime() + 5 * 60_000).toISOString() }) });
-    if (!rows[0]?.id) throw new AuthStoreError();
+    if (!rows[0]?.id) throw this.storageFailure("POST device_pairing_requests");
     return rows[0].id;
   }
 
@@ -182,7 +212,7 @@ export class SupabaseAuthStore {
 
   async setParticipantPresence(sessionId: string, state: "available" | "away" | "connecting", now: Date) {
     const result = await this.request<string>("rpc/set_participant_presence", { method: "POST", body: JSON.stringify({ p_session_id: sessionId, p_state: state, p_now: now.toISOString() }) });
-    if (!result) throw new AuthStoreError();
+    if (!result) throw this.storageFailure("POST rpc.set_participant_presence");
     return result;
   }
 
